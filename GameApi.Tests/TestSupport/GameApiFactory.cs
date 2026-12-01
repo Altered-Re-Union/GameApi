@@ -25,6 +25,7 @@ public sealed class GameApiFactory : WebApplicationFactory<Program>
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
+        builder.UseSetting("Deckfmt:ManifestUrl", ""); // the embedded tables: no network in tests
         builder.UseSetting("AlteredBgaApi:BaseUrl", "http://127.0.0.1:1/");
         builder.UseSetting("AlteredBgaApi:ApiKey", "test-bga-api-key");
         builder.UseSetting("Keycloak:TestSigningKey", JwtTokenHelper.TestSigningKey);

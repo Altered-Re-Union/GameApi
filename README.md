@@ -114,6 +114,16 @@ gateway:
 dotnet test
 ```
 
+## Deckfmt tables
+
+The Deckfmt codec tables (sets, factions, rarities, products) are embedded (`Deckfmt/Config/v*.json`) and also
+published by CardApi (`deckfmt/manifest.json` in the formats bucket): a new set is a new revision of the latest
+version, a set whose numbers no longer fit a new version. `DeckfmtTablesRefresher` reads the manifest at startup and
+every `Deckfmt:RefreshSeconds` (default 600), and loads a table when it is newer than the one in use, matches its
+sha256 and keeps every code of the revision it replaces. Anything else is logged and the tables in use stay, the
+embedded ones at worst. `Deckfmt:ManifestUrl` (default: the prod bucket) empty = embedded tables only. The same code
+lives in DeckApi and altered-bga-api / GameApi: keep the three copies identical.
+
 ## Deploy
 
 Same shape as `altered-bga-api`: `build/Dockerfile` (`app` and `migrations`

@@ -1,3 +1,5 @@
+using AlteredBgaApi.Deckfmt;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using GameApi.Consolidation;
 using GameApi.Data;
 using GameApi.GameSync;
@@ -26,6 +28,12 @@ var bgaApiKey = builder.Configuration["AlteredBgaApi:ApiKey"]
 builder.Services.AddHttpClient(GameSyncClientRegistration.HttpClientName, client =>
     GameSyncClientRegistration.Configure(client, bgaApiBaseUrl, bgaApiKey));
 
+// Deckfmt tables published by CardApi (Deckfmt:ManifestUrl): new sets without a redeploy. See DeckfmtTablesRefresher.
+builder.Services.TryAddSingleton(TimeProvider.System);
+builder.Services.AddSingleton(DeckfmtTables.Shared);
+builder.Services.AddHttpClient(nameof(DeckfmtTablesRefresher), c => c.Timeout = TimeSpan.FromSeconds(builder.Configuration.GetValue("Deckfmt:TimeoutSeconds", 15)));
+builder.Services.AddSingleton<DeckfmtTablesRefresher>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DeckfmtTablesRefresher>());
 builder.Services.Configure<ConsolidationOptions>(
     builder.Configuration.GetSection(ConsolidationOptions.SectionName));
 builder.Services.AddHostedService<ConsolidationWorker>();
