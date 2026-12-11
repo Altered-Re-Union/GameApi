@@ -1,3 +1,4 @@
+using GameApi.Archives;
 using GameApi.Data;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -15,9 +16,16 @@ namespace GameApi.Tests.TestSupport;
 /// it. The consolidation worker is disabled by default -- it would otherwise
 /// poll a bga-api base URL that doesn't exist in tests.
 /// </summary>
-public sealed class GameApiFactory : WebApplicationFactory<Program>
+public sealed class GameApiFactory(bool archiveStoreConfigured = true) : WebApplicationFactory<Program>
 {
     private readonly string _dbName = Guid.NewGuid().ToString();
+
+    public string GameServerApiKey { get; } = "test-gameserver-key";
+
+    public string LobbyApiKey { get; } = "test-lobby-key";
+
+    /// <summary>The archive store the app writes to, in memory (or an unconfigured one, with archiveStoreConfigured: false).</summary>
+    public InMemoryArchiveStore ArchiveStore { get; } = new();
 
     public string AdjustmentApiKey { get; } = "test-adjustment-key";
 
@@ -31,6 +39,8 @@ public sealed class GameApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("Keycloak:TestSigningKey", JwtTokenHelper.TestSigningKey);
         builder.UseSetting("ApiKeys:Adjustment", AdjustmentApiKey);
         builder.UseSetting("ApiKeys:DeckApi", DeckApiKey);
+        builder.UseSetting("ApiKeys:GameServer", GameServerApiKey);
+        builder.UseSetting("ApiKeys:Lobby", LobbyApiKey);
         builder.UseSetting("Consolidation:Enabled", "false");
 
         builder.ConfigureServices(services =>
@@ -38,6 +48,8 @@ public sealed class GameApiFactory : WebApplicationFactory<Program>
             services.RemoveAll<DbContextOptions<GameApiDbContext>>();
             services.RemoveAll<IDbContextOptionsConfiguration<GameApiDbContext>>();
             services.AddDbContext<GameApiDbContext>(options => options.UseInMemoryDatabase(_dbName));
+            services.RemoveAll<IArchiveStore>();
+            services.AddSingleton<IArchiveStore>(archiveStoreConfigured ? ArchiveStore : new UnconfiguredArchiveStore());
         });
     }
 }

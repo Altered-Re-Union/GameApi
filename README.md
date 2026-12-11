@@ -85,6 +85,87 @@ Separate auth models, by how privileged the route is and who calls it:
   `401` on a missing/wrong key, and always `401` while that key is
   unconfigured. `400` on a malformed cursor.
 
+### Altered Arena game archives
+
+Every game played on Altered Arena is kept, to replay it and attach it to a bug report
+(Altered-Re-Union/GameApi#5). The nextgen-rust game server writes each finished game as an archive,
+`<game id>.archive.jsonl.zst` (JSON Lines, zstd: `GameEngine/docs/game-archive-format.md` in
+Altered-Re-Union/Game). GameApi stores it **byte for byte, as one object per game** in the archive store
+(`Archives:Storage`, below), never recompressed, and the game and its seats in the database (`GamesV2`,
+`PlayerGamesV2`, kept apart from the BGA mirror and joined to it only when reading, on the player's ReUnion
+account). Code in [`Archives/`](Archives/).
+
+- `POST /api/archives` -- called by the game server when a game ends. `Authorization: Bearer <key>`
+  matching `ApiKeys:GameServer` (`401` otherwise, and always `401` while unset). Body
+  `multipart/form-data` with two parts:
+  - `metadata`: JSON, a field or a file part. Dates are Unix time in milliseconds, as in the archive.
+
+    ```json
+    {
+      "game": "3f9a01c27be04d11",
+      "archiveFormat": "1.0",
+      "engine": "0.7.0",
+      "mode": "oneVsOne",
+      "format": "Frontier",
+      "private": false,
+      "createdAt": 1767225600000,
+      "startedAt": 1767225642000,
+      "endedAt": 1767226555000,
+      "seats": [
+        { "name": "Alice", "account": "<keycloak sub>", "deck": "1 ALT_CORE_B_AX_01_C\n3 ALT_CORE_B_AX_04_C\n..." },
+        { "name": "Zhen", "bot": "deck:zhen-zephyr", "deck": "..." }
+      ],
+      "result": { "status": "finished", "winner": { "team": 0, "winners": [0], "reason": "checkVictory" },
+                  "days": 6, "steps": 74, "duration": 912345 }
+    }
+    ```
+
+    - Required: `game` (1-64 letters, digits, `-`, `_`), `archiveFormat` and `engine` (the archive header's
+      `format` and `engine`), `mode` (`oneVsOne` or `twoVsTwo`), `endedAt`, `seats` and `result`.
+    - `seats`: exactly 2 in `oneVsOne`, 4 in `twoVsTwo`, in seat order; `{}` for a seat with nothing to say.
+      `account` is the player's ReUnion (Keycloak) `sub` as the lobby gives it (none for a guest or an AI);
+      `deck` is the decklist as submitted, one `<quantity> <card reference>` per line. GameApi stores it
+      Deckfmt-compressed, like the BGA decks; a deck it cannot encode (a card its tables don't know) is
+      logged and the game stored without it.
+    - `result` is the archive's end line, sent as it is (unknown keys such as `steps` are ignored): `status`
+      (`finished`, `abandoned`, `voided`), then `winner` (`team` 0 or 1) or `draw` for a finished game and
+      neither otherwise, `days` and `duration`. Teams: in `oneVsOne` the team is the seat; in `twoVsTwo`,
+      team 0 is seats 0 and 2, team 1 seats 1 and 3.
+    - `format` (the deck format) and `private` (a private room's game) are what the lobby knows, both optional.
+  - `archive`: the `.archive.jsonl.zst` file as the server wrote it (zstd, checked by its magic number), at
+    most `Archives:MaxArchiveBytes` compressed: **200 KB by default**, 12 to 15 times an ordinary game.
+
+  Answers:
+  - `201` with an acknowledgment `{ game, objectKey, sizeBytes, sha256, receivedAt, duplicate }` once the
+    object **and** its rows are written (the server may then delete its journal).
+  - `200` with `duplicate: true` for the same archive sent again: it changes nothing.
+  - `409` for a different archive under a game id already stored (two games sharing an id): the first is
+    kept, and the server should log it.
+  - `413` for an archive over the limit, with the limit in the body for the server's log:
+    `{ "error": "The archive is 204801 bytes. An archive may be at most 204800 bytes (200 KB) compressed.",
+    "maxArchiveBytes": 204800, "archiveBytes": 204801 }`. A request far over it is refused before it is
+    read, with the same `error` ending and no `archiveBytes`.
+  - `400` on bad metadata or a file that isn't zstd, with the first problem in `error`.
+
+**Who may read a game is not GameApi's call.** The lobby (MatchMaking) decides it -- a player of the game, a
+tournament's owner for the games of their tournament, an admin -- from the player's token and what it knows.
+The lobby lists the games here; to replay one, it has the game server load the archive, so the file never
+passes through the lobby. Both read routes are service-to-service, and no Keycloak token opens them:
+
+- `GET /api/archives?account=<sub>&page=&pageSize=<1..100, default 20>` -- for the lobby: `Authorization:
+  Bearer <key>` matching `ApiKeys:Lobby` (`401` otherwise, always `401` while unset). The stored games, newest
+  first (`endedAt`): `{ games, totalCount, page, pageSize }`, each game with `mode`, `format`, `private`,
+  `status`, `winner`, `draw`, `endReason`, `days`, `durationMs`, its dates, `engine`, `sizeBytes`, and its
+  seats as `{ seat, team, name, bot, account, winner, deck }` (`deck` Deckfmt-compressed). `account` keeps the
+  games that account played a seat of; without it, every game.
+- `GET /api/archives/{gameId}` -- for the game server: `Authorization: Bearer <key>` matching
+  `ApiKeys:GameServer`, the key it stores archives with (`401` otherwise, the lobby's key included). The
+  archive as stored (`application/zstd`, attachment `<game id>.archive.jsonl.zst`), `404` for an unknown game.
+  It still carries its own `metadata` key (names and accounts of every seat, see the format doc, section 1).
+
+While `Archives:Storage` is empty every archive route answers `503`, so the service still starts where no
+bucket is configured.
+
 The players route's `bgaName` is slated for removal once the website reads
 `pseudo` (the ReUnion pseudo) instead; new consumers should use `pseudo`.
 
@@ -95,6 +176,24 @@ Needs a Postgres reachable at `ConnectionStrings:gameapidb`
 user+password `postgres`), and a running `altered-bga-api` instance to poll
 (`AlteredBgaApi:BaseUrl`, `AlteredBgaApi:ApiKey` matching its
 `ApiKeys:GameSync`):
+
+In Development, archives go to a local folder (`Archives:Storage=filesystem`, `Archives:Directory=archives-dev`,
+git-ignored), the game server's key is `dev-gameserver-key` and the lobby's `dev-lobby-key`. On preprod/prod they go to the Object Storage
+bucket (AlteredOps#44):
+
+| Setting | |
+|---|---|
+| `Archives__Storage` | `s3` |
+| `Archives__S3__ServiceUrl` | e.g. `https://s3.fr-par.scw.cloud` |
+| `Archives__S3__Region` | e.g. `fr-par` |
+| `Archives__S3__Bucket` | the archives bucket |
+| `Archives__S3__AccessKey` / `Archives__S3__SecretKey` | GameApi's own IAM keys |
+| `Archives__S3__KeyPrefix` | optional, empty by default |
+| `ApiKeys__GameServer` | the key the game server sends to store and load archives |
+| `ApiKeys__Lobby` | the key the lobby (MatchMaking) sends to list games |
+
+Objects are written with `Content-Type: application/zstd`, path-style addressing, and no flexible checksums
+(AWS SDK v4 sends them by default; S3-compatible stores don't all accept them).
 
 ```
 docker run --rm -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=gameapidb -p 5433:5432 postgres:17

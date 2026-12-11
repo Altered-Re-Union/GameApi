@@ -15,6 +15,10 @@ public class GameApiDbContext(DbContextOptions<GameApiDbContext> options) : DbCo
 
     public DbSet<SyncCursor> SyncCursors => Set<SyncCursor>();
 
+    public DbSet<GameV2> GamesV2 => Set<GameV2>();
+
+    public DbSet<PlayerGameV2> PlayerGamesV2 => Set<PlayerGameV2>();
+
     protected override void OnModelCreating(ModelBuilder b)
     {
         b.Entity<Game>(e =>
@@ -51,6 +55,29 @@ public class GameApiDbContext(DbContextOptions<GameApiDbContext> options) : DbCo
         b.Entity<SyncCursor>(e =>
         {
             e.HasKey(x => x.Id);
+        });
+
+        // Altered Arena games (Archives/ArchivesHandler), apart from the BGA mirror above.
+        b.Entity<GameV2>(e =>
+        {
+            e.ToTable("GamesV2");
+            e.HasKey(x => x.GameId);
+            e.Property(x => x.GameId).HasMaxLength(64);
+            e.Property(x => x.ArchiveSha256).HasMaxLength(64).IsFixedLength();
+            e.HasIndex(x => x.ReceivedAt);
+            e.HasIndex(x => x.EndedAt);
+        });
+
+        b.Entity<PlayerGameV2>(e =>
+        {
+            e.ToTable("PlayerGamesV2");
+            e.HasKey(x => new { x.GameId, x.Seat });
+            e.Property(x => x.GameId).HasMaxLength(64);
+            e.HasIndex(x => x.ReunionUserId);
+            e.HasOne(x => x.Game)
+                .WithMany(g => g.Players)
+                .HasForeignKey(x => x.GameId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
     }
 }
