@@ -88,6 +88,10 @@ builder.Services.AddAuthorizationBuilder()
 
 var app = builder.Build();
 
+// Build the archive store now: a misconfigured Archives section stops the service at startup instead of
+// failing the game server's first upload. An empty Archives:Storage is not an error (the routes answer 503).
+app.Services.GetRequiredService<IArchiveStore>();
+
 app.UseAuthentication();
 app.UseAuthorization();
 

@@ -93,7 +93,7 @@ Every game played on Altered Arena is kept, to replay it and attach it to a bug 
 Altered-Re-Union/Game). GameApi stores it **byte for byte, as one object per game** in the archive store
 (`Archives:Storage`, below), never recompressed, and the game and its seats in the database (`GamesV2`,
 `PlayerGamesV2`, kept apart from the BGA mirror and joined to it only when reading, on the player's ReUnion
-account). Code in [`Archives/`](Archives/).
+account). Code in [`Archives/`](Archives/); full reference in [docs/api/archives.md](docs/api/archives.md).
 
 - `POST /api/archives` -- called by the game server when a game ends. `Authorization: Bearer <key>`
   matching `ApiKeys:GameServer` (`401` otherwise, and always `401` while unset). Body
@@ -144,7 +144,7 @@ account). Code in [`Archives/`](Archives/).
   - `413` for an archive over the limit, with the limit in the body for the server's log:
     `{ "error": "The archive is 204801 bytes. An archive may be at most 204800 bytes (200 KB) compressed.",
     "maxArchiveBytes": 204800, "archiveBytes": 204801 }`. A request far over it is refused before it is
-    read, with the same `error` ending and no `archiveBytes`.
+    read, with the same `error` ending and `archiveBytes: null`.
   - `400` on bad metadata or a file that isn't zstd, with the first problem in `error`.
 
 **Who may read a game is not GameApi's call.** The lobby (MatchMaking) decides it -- a player of the game, a

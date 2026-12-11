@@ -60,8 +60,8 @@ flowchart LR
     store -->|"GET /api/archives/{gameId}"| server
 ```
 
-1. When a game ends, the game server sends its archive and a JSON description of the game (see the README's
-   "Altered Arena game archives" section for the contract), with `ApiKeys:GameServer`.
+1. When a game ends, the game server sends its archive and a JSON description of the game, with
+   `ApiKeys:GameServer` (the routes are described in [api/archives.md](api/archives.md)).
 2. The archive is written to the archive store (`Archives:Storage`: an S3 bucket, or a local folder in
    development), never to the database. It is at most `Archives:MaxArchiveBytes` (200 KB) compressed.
 3. Then one `GamesV2` row and one `PlayerGamesV2` row per seat are written, in one transaction. Each seat's
