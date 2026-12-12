@@ -480,3 +480,6 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+# Archives:Storage=filesystem in Development writes here
+archives-dev/

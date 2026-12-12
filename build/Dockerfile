@@ -5,7 +5,8 @@
 #   docker build -f build/Dockerfile --target migrations -t gameapi-migrations .
 #
 # `app`: the consolidation worker + read API. Expects ConnectionStrings__gameapidb,
-# AlteredBgaApi__BaseUrl, AlteredBgaApi__ApiKey, ApiKeys__GameApi.
+# AlteredBgaApi__BaseUrl, AlteredBgaApi__ApiKey, ApiKeys__*, and for game archives
+# Archives__Storage=s3 with Archives__S3__* (see README).
 #
 # `migrations` is a one-shot container that applies EF Core migrations and
 # exits. The compiled-in connection string comes from

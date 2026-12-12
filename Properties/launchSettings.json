@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json.schemastore.org/launchsettings.json",
+  "profiles": {
+    "filesystem": {
+      "commandName": "Project",
+      "applicationUrl": "http://localhost:5080",
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      }
+    },
+    "s3": {
+      "commandName": "Project",
+      "applicationUrl": "http://localhost:5080",
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "Archives__Storage": "s3",
+        "Archives__S3__ServiceUrl": "http://localhost:9000",
+        "Archives__S3__Region": "us-east-1",
+        "Archives__S3__Bucket": "gameapi-archives",
+        "Archives__S3__AccessKey": "gameapi",
+        "Archives__S3__SecretKey": "gameapi-dev-secret"
+      }
+    }
+  }
+}
