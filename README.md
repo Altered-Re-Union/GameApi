@@ -249,3 +249,23 @@ Same shape as `altered-bga-api`: `build/Dockerfile` (`app` and `migrations`
 targets) built and pushed by `.github/workflows/publish.yml`. Wiring this
 into `AlteredOps` and choosing a `bga-api.altered.re`-equivalent hostname is
 a follow-up, not done by this scaffold.
+
+## Check the local data
+
+With `docker compose up -d` running (see [Run locally](#run-locally)):
+
+**Archives (Silo):** the web console is at <http://localhost:9001>, user `gameapi`, password `gameapi-dev-secret`.
+Each stored archive is in the `gameapi-archives` bucket as `<game id>.archive.jsonl.zst`.
+
+**Games (Postgres):** query the `GamesV2` and `PlayerGamesV2` tables with `psql` in the container:
+
+```powershell
+docker compose exec postgres psql -U postgres -d gameapidb -c 'select "GameId", "Mode", "Winner", "EndedAt", "ArchiveSizeBytes" from "GamesV2" order by "ReceivedAt" desc'
+```
+
+```powershell
+docker compose exec postgres psql -U postgres -d gameapidb -c 'select "GameId", "Seat", "Team", "ReunionUserId", "IsWinner" from "PlayerGamesV2"'
+```
+
+A desktop client (DBeaver, pgAdmin, DataGrip...) connects with host `localhost`, port `5432`, database
+`gameapidb`, user and password `postgres`.
