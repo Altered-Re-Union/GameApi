@@ -171,15 +171,41 @@ The players route's `bgaName` is slated for removal once the website reads
 
 ## Run locally
 
-Needs a Postgres reachable at `ConnectionStrings:gameapidb`
-(`appsettings.Development.json` defaults to `localhost` / db `gameapidb` /
-user+password `postgres`), and a running `altered-bga-api` instance to poll
-(`AlteredBgaApi:BaseUrl`, `AlteredBgaApi:ApiKey` matching its
-`ApiKeys:GameSync`):
+`docker-compose.yaml` starts what GameApi needs on your machine: Postgres on `localhost:5432` (db `gameapidb`,
+user and password `postgres`, as in `appsettings.Development.json`) with the migrations applied, and an
+S3-compatible store on `localhost:9000` with an empty `gameapi-archives` bucket (web console on
+`localhost:9001`, user `gameapi`, password `gameapi-dev-secret`). The store is
+[Silo](https://github.com/pgsty/silo), the maintained fork of MinIO, which no longer publishes images. Then run
+GameApi itself on `http://localhost:5080`, with archives in a local folder or in that store:
 
-In Development, archives go to a local folder (`Archives:Storage=filesystem`, `Archives:Directory=archives-dev`,
-git-ignored), the game server's key is `dev-gameserver-key` and the lobby's `dev-lobby-key`. On preprod/prod they go to the Object Storage
-bucket (AlteredOps#44):
+```powershell
+docker compose up -d
+```
+
+```powershell
+dotnet run
+```
+
+```powershell
+dotnet run --launch-profile s3
+```
+
+| Launch profile | Archives go to |
+|---|---|
+| `filesystem` (default) | `archives-dev/`, git-ignored (`Archives:Storage=filesystem`) |
+| `s3` | the compose file's store, through the same S3 code as preprod/prod |
+
+The `migrations` service applies the migrations of the code checked out when its image was built: after
+pulling or adding a migration, run `docker compose up -d --build migrations` (or `dotnet ef database update`).
+`docker compose down -v` deletes the database and the bucket's contents.
+
+The consolidation worker also polls `altered-bga-api` (`AlteredBgaApi:BaseUrl`, `AlteredBgaApi:ApiKey`
+matching its `ApiKeys:GameSync`). Without one running locally, start GameApi with
+`$env:Consolidation__Enabled='false'` to keep it quiet. In Development the game server's key is
+`dev-gameserver-key` and the lobby's `dev-lobby-key`; [docs/api/archives.md](docs/api/archives.md#examples)
+has `curl.exe` calls to try the archive routes.
+
+On preprod/prod, archives go to the Object Storage bucket (AlteredOps#44):
 
 | Setting | |
 |---|---|
@@ -194,12 +220,6 @@ bucket (AlteredOps#44):
 
 Objects are written with `Content-Type: application/zstd`, path-style addressing, and no flexible checksums
 (AWS SDK v4 sends them by default; S3-compatible stores don't all accept them).
-
-```
-docker run --rm -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=gameapidb -p 5433:5432 postgres:17
-dotnet ef database update
-dotnet run
-```
 
 ## Tests
 
