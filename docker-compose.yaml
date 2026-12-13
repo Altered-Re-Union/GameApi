@@ -1,0 +1,79 @@
+# Local services for running GameApi on your machine (see the README, "Run locally"):
+#
+#   docker compose up -d        Postgres on localhost:5432, migrated; Silo (MinIO fork) on localhost:9000
+#                               with the gameapi-archives bucket (web console: http://localhost:9001)
+#   docker compose down         stop them, keeping the data
+#   docker compose down -v      stop them and delete the data
+#
+# GameApi itself runs outside Docker with `dotnet run`: the default launch profile stores archives in a
+# local folder, `--launch-profile s3` stores them in Silo. Every credential here is a
+# development value, also written in Properties/launchSettings.json and appsettings.Development.json.
+
+name: gameapi
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: gameapidb
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d gameapidb"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Applies the EF Core migrations once Postgres is up, then exits. Built from build/Dockerfile, so it applies
+  # the migrations of the code checked out here: run `docker compose up -d --build migrations` after pulling
+  # or adding a migration.
+  migrations:
+    build:
+      context: .
+      dockerfile: build/Dockerfile
+      target: migrations
+    command: ["--connection", "Host=postgres;Database=gameapidb;Username=postgres;Password=postgres"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # S3-compatible object store standing in for the Scaleway bucket: Silo, Pigsty's maintained fork of MinIO
+  # (MinIO itself no longer publishes images). https://github.com/pgsty/silo
+  s3:
+    image: pgsty/silo:RELEASE.2026-12-07T07-00-00Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: gameapi
+      MINIO_ROOT_PASSWORD: gameapi-dev-secret
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console, sign in with the root user above
+    volumes:
+      - s3-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/live"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Creates the archives bucket once the store is up, then exits. Uses the mc client shipped in the same image.
+  s3-bucket:
+    image: pgsty/silo:RELEASE.2026-12-07T07-00-00Z
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        mc alias set local http://s3:9000 gameapi gameapi-dev-secret &&
+        mc mb --ignore-existing local/gameapi-archives
+    depends_on:
+      s3:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  postgres-data:
+  s3-data:

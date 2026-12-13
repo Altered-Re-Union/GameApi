@@ -1,4 +1,5 @@
 using AlteredBgaApi.Deckfmt;
+using GameApi.Archives;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using GameApi.Consolidation;
 using GameApi.Data;
@@ -37,6 +38,13 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<DeckfmtTablesRefre
 builder.Services.Configure<ConsolidationOptions>(
     builder.Configuration.GetSection(ConsolidationOptions.SectionName));
 builder.Services.AddHostedService<ConsolidationWorker>();
+
+// Altered Arena game archives (Archives/ArchivesHandler.cs): one object per game in the archive store
+// (Archives:Storage = s3 on preprod/prod, filesystem on a developer's machine), its metadata in the
+// database. Left empty, the archive routes answer 503 rather than the service failing to start.
+builder.Services.Configure<ArchiveStorageOptions>(builder.Configuration.GetSection(ArchiveStorageOptions.SectionName));
+builder.Services.AddSingleton<IArchiveStore>(sp =>
+    ArchiveStorageRegistration.Create(sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<ArchiveStorageOptions>>().Value));
 
 // GameApi's own /api/* routes (below) are gated on an AlteredAuth (Keycloak)
 // bearer token carrying the "bga-game-history" scope, not an API key -- this
@@ -80,6 +88,10 @@ builder.Services.AddAuthorizationBuilder()
 
 var app = builder.Build();
 
+// Build the archive store now: a misconfigured Archives section stops the service at startup instead of
+// failing the game server's first upload. An empty Archives:Storage is not an error (the routes answer 503).
+app.Services.GetRequiredService<IArchiveStore>();
+
 app.UseAuthentication();
 app.UseAuthorization();
 
@@ -93,6 +105,16 @@ var adjustmentApiKey = app.Configuration["ApiKeys:Adjustment"];
 // not a reader-facing route: its own static key, same per-consumer convention
 // as ApiKeys:Adjustment. Empty/missing config fails closed (always 401).
 var deckApiKey = app.Configuration["ApiKeys:DeckApi"];
+
+// The nextgen-rust game server stores an archive when a game ends (POST /api/archives) and loads one
+// to replay it (GET /api/archives/{gameId}): its own static key, same per-consumer convention.
+// Empty/missing config fails closed (always 401).
+var gameServerApiKey = app.Configuration["ApiKeys:GameServer"];
+
+// GET /api/archives (below) is for the lobby (MatchMaking), which decides who may see which game -- a
+// player of it, a tournament's owner, an admin -- and has the game server load the replay. GameApi
+// holds no such rule: its own key, fails closed while unset.
+var lobbyApiKey = app.Configuration["ApiKeys:Lobby"];
 
 app.MapGet("/healthz", () => Results.Ok());
 
@@ -130,6 +152,43 @@ app.MapGet("/api/tournament-decks", async (
     }
 
     return await TournamentDecksHandler.HandleAsync(db, query, cancellationToken);
+});
+
+app.MapPost("/api/archives", async (
+    HttpContext httpContext, GameApiDbContext db, IArchiveStore store,
+    Microsoft.Extensions.Options.IOptions<ArchiveStorageOptions> options, TimeProvider time, ILoggerFactory loggerFactory,
+    CancellationToken cancellationToken) =>
+{
+    if (!ApiKeyAuth.Matches(PresentedBearerKey(httpContext), gameServerApiKey))
+    {
+        return Results.Unauthorized();
+    }
+
+    return await ArchivesHandler.UploadAsync(httpContext, db, store, options, time, loggerFactory, cancellationToken);
+});
+
+app.MapGet("/api/archives", async (
+    HttpContext httpContext, GameApiDbContext db, IArchiveStore store,
+    [AsParameters] ArchivesQuery query, CancellationToken cancellationToken) =>
+{
+    if (!ApiKeyAuth.Matches(PresentedBearerKey(httpContext), lobbyApiKey))
+    {
+        return Results.Unauthorized();
+    }
+
+    return await ArchivesHandler.ListAsync(db, store, query, cancellationToken);
+});
+
+app.MapGet("/api/archives/{gameId}", async (
+    HttpContext httpContext, GameApiDbContext db, IArchiveStore store, string gameId,
+    ILoggerFactory loggerFactory, CancellationToken cancellationToken) =>
+{
+    if (!ApiKeyAuth.Matches(PresentedBearerKey(httpContext), gameServerApiKey))
+    {
+        return Results.Unauthorized();
+    }
+
+    return await ArchivesHandler.DownloadAsync(db, store, gameId, loggerFactory, cancellationToken);
 });
 
 app.Run();

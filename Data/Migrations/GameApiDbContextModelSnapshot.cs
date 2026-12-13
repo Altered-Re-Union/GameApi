@@ -54,6 +54,83 @@ namespace GameApi.Data.Migrations
                     b.ToTable("Games");
                 });
 
+            modelBuilder.Entity("GameApi.Data.Entities.GameV2", b =>
+                {
+                    b.Property<string>("GameId")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("ArchiveFormat")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("ArchiveKey")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("ArchiveSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character(64)")
+                        .IsFixedLength();
+
+                    b.Property<long>("ArchiveSizeBytes")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTimeOffset?>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("Days")
+                        .HasColumnType("integer");
+
+                    b.Property<long>("DurationMs")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("EndReason")
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset>("EndedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Engine")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Format")
+                        .HasColumnType("text");
+
+                    b.Property<bool>("IsDraw")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("IsPrivate")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Mode")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset>("ReceivedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("StartedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<short?>("Winner")
+                        .HasColumnType("smallint");
+
+                    b.HasKey("GameId");
+
+                    b.HasIndex("EndedAt");
+
+                    b.HasIndex("ReceivedAt");
+
+                    b.ToTable("GamesV2", (string)null);
+                });
+
             modelBuilder.Entity("GameApi.Data.Entities.PlayerGame", b =>
                 {
                     b.Property<long>("Id")
@@ -91,6 +168,40 @@ namespace GameApi.Data.Migrations
                     b.HasIndex("TableId", "BgaUserId");
 
                     b.ToTable("PlayerGames");
+                });
+
+            modelBuilder.Entity("GameApi.Data.Entities.PlayerGameV2", b =>
+                {
+                    b.Property<string>("GameId")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<short>("Seat")
+                        .HasColumnType("smallint");
+
+                    b.Property<string>("Bot")
+                        .HasColumnType("text");
+
+                    b.Property<string>("Deck")
+                        .HasColumnType("text");
+
+                    b.Property<bool>("IsWinner")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Name")
+                        .HasColumnType("text");
+
+                    b.Property<string>("ReunionUserId")
+                        .HasColumnType("text");
+
+                    b.Property<short>("Team")
+                        .HasColumnType("smallint");
+
+                    b.HasKey("GameId", "Seat");
+
+                    b.HasIndex("ReunionUserId");
+
+                    b.ToTable("PlayerGamesV2", (string)null);
                 });
 
             modelBuilder.Entity("GameApi.Data.Entities.PlayerTournament", b =>
@@ -211,9 +322,25 @@ namespace GameApi.Data.Migrations
                     b.Navigation("Game");
                 });
 
+            modelBuilder.Entity("GameApi.Data.Entities.PlayerGameV2", b =>
+                {
+                    b.HasOne("GameApi.Data.Entities.GameV2", "Game")
+                        .WithMany("Players")
+                        .HasForeignKey("GameId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Game");
+                });
+
             modelBuilder.Entity("GameApi.Data.Entities.Game", b =>
                 {
                     b.Navigation("PlayerGames");
+                });
+
+            modelBuilder.Entity("GameApi.Data.Entities.GameV2", b =>
+                {
+                    b.Navigation("Players");
                 });
 #pragma warning restore 612, 618
         }

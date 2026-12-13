@@ -22,6 +22,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- A real archive written by nextgen-rust: Altered-Game-Monorepo/GameEngine/docs/replay-samples/game-1.archive.jsonl.zst. -->
+    <None Include="Archives\Fixtures\*.zst" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\GameApi.csproj" />
   </ItemGroup>
 
