@@ -17,17 +17,24 @@ builder.Services.AddDbContext<GameApiDbContext>(options =>
         ?? throw new InvalidOperationException("ConnectionStrings:gameapidb is not configured.")));
 
 // The consolidation worker's only outbound dependency: altered-bga-api's raw
-// game feed. BaseUrl/ApiKey are read once at startup -- unlike some routes in
-// that gateway, there's no reason to defer this, the worker needs both to do
-// anything at all. This is a plain API key (AlteredBgaApi:ApiKey, matching
-// bga-api's own ApiKeys:GameSync) -- bga-api authenticates every internal
-// consumer with its own static secret, not AlteredAuth.
-var bgaApiBaseUrl = builder.Configuration["AlteredBgaApi:BaseUrl"]
-    ?? throw new InvalidOperationException("AlteredBgaApi:BaseUrl is not configured.");
-var bgaApiKey = builder.Configuration["AlteredBgaApi:ApiKey"]
-    ?? throw new InvalidOperationException("AlteredBgaApi:ApiKey is not configured.");
-builder.Services.AddHttpClient(GameSyncClientRegistration.HttpClientName, client =>
-    GameSyncClientRegistration.Configure(client, bgaApiBaseUrl, bgaApiKey));
+// game feed. BaseUrl is optional: when blank/unset (e.g. local dev without
+// altered-bga-api), ConsolidationWorker logs once and exits cleanly without
+// creating this client. This is a plain API key (AlteredBgaApi:ApiKey,
+// matching bga-api's own ApiKeys:GameSync) -- bga-api authenticates every
+// internal consumer with its own static secret, not AlteredAuth.
+builder.Services.AddHttpClient(GameSyncClientRegistration.HttpClientName, (sp, client) =>
+{
+    var config = sp.GetRequiredService<IConfiguration>();
+    var bgaApiBaseUrl = config["AlteredBgaApi:BaseUrl"]?.Trim();
+    if (string.IsNullOrEmpty(bgaApiBaseUrl))
+    {
+        throw new InvalidOperationException("AlteredBgaApi:BaseUrl is not configured.");
+    }
+
+    var bgaApiKey = config["AlteredBgaApi:ApiKey"]
+        ?? throw new InvalidOperationException("AlteredBgaApi:ApiKey is not configured.");
+    GameSyncClientRegistration.Configure(client, bgaApiBaseUrl, bgaApiKey);
+});
 
 // Deckfmt tables published by CardApi (Deckfmt:ManifestUrl): new sets without a redeploy. See DeckfmtTablesRefresher.
 builder.Services.TryAddSingleton(TimeProvider.System);
