@@ -114,6 +114,55 @@ public sealed class TournamentsEndpointTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("wrong-key")]
+    public async Task PostAdjustment_ReturnsUnauthorized_BeforeDeserializingMalformedJson_WhenUnauthenticated(string? presentedKey)
+    {
+        var client = _factory.CreateClient();
+        if (presentedKey is not null)
+        {
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", presentedKey);
+        }
+
+        using var content = new StringContent("{bad", System.Text.Encoding.UTF8, "application/json");
+        var response = await client.PostAsync("/api/tournaments/500/players/p1/adjustment", content);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task PostAdjustment_ReturnsUnauthorized_BeforeDeserializingMalformedJson_WhenJwtIsPresented()
+    {
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", JwtTokenHelper.GenerateToken());
+
+        using var content = new StringContent("{bad", System.Text.Encoding.UTF8, "application/json");
+        var response = await client.PostAsync("/api/tournaments/500/players/p1/adjustment", content);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task PostAdjustment_ReturnsBadRequest_ForMalformedJson_WhenAdjustmentApiKeyIsPresented()
+    {
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _factory.AdjustmentApiKey);
+
+        using var content = new StringContent("{bad", System.Text.Encoding.UTF8, "application/json");
+        var response = await client.PostAsync("/api/tournaments/500/players/p1/adjustment", content);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task GetTournamentDecks_ReturnsUnauthorized_BeforeBindingMalformedQuery_WhenUnauthenticated()
+    {
+        var response = await _factory.CreateClient().GetAsync("/api/tournament-decks?pageSize=notanint");
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
     [Fact]
     public async Task GetPlayers_ExposesReunionUserIdAndPseudo_AlongsideBgaName()
     {

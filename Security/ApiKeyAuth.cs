@@ -25,4 +25,20 @@ public static class ApiKeyAuth
         return CryptographicOperations.FixedTimeEquals(
             Encoding.UTF8.GetBytes(presentedKey), Encoding.UTF8.GetBytes(configuredKey));
     }
+
+    public static string? PresentedBearerKey(HttpContext httpContext)
+    {
+        const string bearerPrefix = "Bearer ";
+        var header = httpContext.Request.Headers.Authorization.ToString();
+        return header.StartsWith(bearerPrefix, StringComparison.Ordinal) ? header[bearerPrefix.Length..] : null;
+    }
+}
+
+/// <summary>Endpoint metadata identifying the static API key required before parameter/body binding runs.</summary>
+public sealed record RequiredApiKeyMetadata(string? ExpectedKey);
+
+public static class ApiKeyEndpointExtensions
+{
+    public static RouteHandlerBuilder RequireApiKey(this RouteHandlerBuilder builder, string? expectedKey) =>
+        builder.WithMetadata(new RequiredApiKeyMetadata(expectedKey));
 }
