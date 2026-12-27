@@ -241,6 +241,18 @@ public sealed class TournamentsEndpointTests : IAsyncLifetime
             Assert.Equal(HttpStatusCode.BadRequest, (await adjClient.PostAsync("/api/tournaments/500/players/p1/adjustment", rawNullJson)).StatusCode);
         }
 
+        // Half of a surrogate pair and broken UTF-8 made the JSON reader throw in the guard itself: 400, not 500.
+        foreach (byte[] bytes in new byte[][]
+        {
+            [.. "{\"winsAdjustment\":1,\"lossesAdjustment\":0,\"note\":\"\\ud800\"}"u8],
+            [.. "{\"winsAdjustment\":1,\"lossesAdjustment\":0,\"note\":\""u8, 0xFF, .. "\"}"u8],
+        })
+        {
+            using var invalid = new ByteArrayContent(bytes);
+            invalid.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            Assert.Equal(HttpStatusCode.BadRequest, (await adjClient.PostAsync("/api/tournaments/500/players/p1/adjustment", invalid)).StatusCode);
+        }
+
         // Literal escaped text "\\u0000" (not a NUL char) must NOT be falsely rejected!
         using (var literalBackslash = new StringContent("""{"winsAdjustment":1,"lossesAdjustment":0,"note":"literal \\u0000 text"}""", Encoding.UTF8, "application/json"))
         {
@@ -286,6 +298,29 @@ public sealed class TournamentsEndpointTests : IAsyncLifetime
         Assert.NotNull(payload);
         Assert.Equal(1, payload.TotalCount);
         Assert.Empty(payload.Tournaments);
+    }
+
+    [Fact]
+    public async Task GetTournaments_PagesThroughTies_WithoutSkippingOrRepeating()
+    {
+        await SeedAsync(db =>
+        {
+            foreach (var id in new long[] { 3, 1, 5, 2, 4 })
+            {
+                db.Tournaments.Add(new Tournament { TournamentParentId = id, ComputedAt = T0, LastGameAt = T0 });
+            }
+        });
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", JwtTokenHelper.GenerateToken());
+
+        var ids = new List<long>();
+        for (var page = 1; page <= 3; page++)
+        {
+            var payload = await client.GetFromJsonAsync<TournamentsResponse>($"/api/tournaments?page={page}&pageSize=2");
+            ids.AddRange(payload!.Tournaments.Select(t => t.TournamentParentId));
+        }
+
+        Assert.Equal([5, 4, 3, 2, 1], ids);
     }
 
     [Fact]

@@ -1,12 +1,13 @@
 using System.Buffers;
 using System.Text.Json;
+using System.Text.Unicode;
 
 namespace GameApi.Security;
 
 /// <summary>
-/// Rejects NUL bytes (<c>\0</c> / <c>%00</c> / JSON <c>\u0000</c>) in request paths, route values,
-/// query strings, and JSON request bodies with HTTP 400 before handlers touch PostgreSQL (which rejects
-/// NUL in UTF-8 text/JSONB with SQLSTATE 22021/22P05). Binary and multipart bodies are left untouched.
+/// Rejects text PostgreSQL cannot store with HTTP 400, before a handler reads it: NUL (<c>\0</c> / <c>%00</c> / JSON
+/// <c>\u0000</c>) in paths, route values, query strings and JSON bodies, and invalid Unicode (broken UTF-8, lone
+/// surrogates) in JSON bodies. Binary and multipart bodies are left untouched.
 /// </summary>
 public static class NullByteGuard
 {
@@ -41,7 +42,7 @@ public static class NullByteGuard
                 }
             }
 
-            if (ContainsNullByteInJson(bodyBytes))
+            if (ContainsInvalidText(bodyBytes))
             {
                 await WriteBadRequestAsync(httpContext);
                 return;
@@ -105,14 +106,14 @@ public static class NullByteGuard
                 && mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase));
     }
 
-    internal static bool ContainsNullByteInJson(ReadOnlySpan<byte> utf8Json)
+    internal static bool ContainsInvalidText(ReadOnlySpan<byte> utf8Json)
     {
         if (utf8Json.IsEmpty)
         {
             return false;
         }
 
-        if (utf8Json.IndexOf((byte)0) >= 0)
+        if (utf8Json.IndexOf((byte)0) >= 0 || !Utf8.IsValid(utf8Json))
         {
             return true;
         }
@@ -135,6 +136,11 @@ public static class NullByteGuard
                 }
             }
         }
+        catch (InvalidOperationException)
+        {
+            // An escape that is half of a surrogate pair ("\ud800"): GetString() throws, and so would any handler reading it.
+            return true;
+        }
         catch (JsonException)
         {
             // Malformed JSON is handled downstream by the endpoint's own 400 response.
@@ -145,5 +151,5 @@ public static class NullByteGuard
     }
 
     private static Task WriteBadRequestAsync(HttpContext httpContext) =>
-        Results.BadRequest(new { error = "Null bytes are not allowed in request input." }).ExecuteAsync(httpContext);
+        Results.BadRequest(new { error = "Null bytes and invalid Unicode are not allowed in request input." }).ExecuteAsync(httpContext);
 }

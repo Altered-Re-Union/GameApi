@@ -33,6 +33,8 @@ public static class TournamentsHandler
             ? []
             : await filtered
                 .OrderByDescending(t => t.LastGameAt ?? t.ComputedAt)
+                // A pass computes many tournaments at the same instant: without a unique key, two pages could overlap
+                .ThenByDescending(t => t.TournamentParentId)
                 .Skip((int)offset)
                 .Take(pageSize)
                 .Select(t => new TournamentSummary(
