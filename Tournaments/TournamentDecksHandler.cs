@@ -113,6 +113,7 @@ public static class TournamentDecksHandler
             {
                 var wire = JsonSerializer.Deserialize<Wire>(Base64Url.DecodeFromChars(value));
                 if (wire?.C is null || wire.U is null
+                    || wire.C.Contains('\0') || wire.U.Contains('\0')
                     || !DateTimeOffset.TryParse(wire.C, null, System.Globalization.DateTimeStyles.RoundtripKind, out var computedAt))
                 {
                     return null;

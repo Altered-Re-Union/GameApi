@@ -1,3 +1,4 @@
+using System.Text.Json;
 using GameApi.Data;
 using GameApi.Data.Entities;
 using Microsoft.EntityFrameworkCore;
@@ -15,6 +16,35 @@ namespace GameApi.Tournaments;
 /// </summary>
 public static class AdjustmentHandler
 {
+    /// <summary>
+    /// Reads the JSON body after route matching and API-key authentication have already run,
+    /// so unauthenticated requests with a non-JSON Content-Type return 401 instead of 415.
+    /// </summary>
+    public static async Task<IResult> HandleHttpAsync(
+        GameApiDbContext db, long tournamentParentId, string bgaUserId, HttpRequest httpRequest, CancellationToken cancellationToken)
+    {
+        if (!httpRequest.HasJsonContentType())
+        {
+            return Results.StatusCode(StatusCodes.Status415UnsupportedMediaType);
+        }
+
+        AdjustmentRequest? request;
+        try
+        {
+            request = await httpRequest.ReadFromJsonAsync<AdjustmentRequest?>(cancellationToken);
+        }
+        catch (JsonException)
+        {
+            return Results.BadRequest(new { error = "Invalid JSON request body." });
+        }
+        catch (BadHttpRequestException ex)
+        {
+            return Results.StatusCode(ex.StatusCode);
+        }
+
+        return await HandleAsync(db, tournamentParentId, bgaUserId, request, cancellationToken);
+    }
+
     public static async Task<IResult> HandleAsync(
         GameApiDbContext db, long tournamentParentId, string bgaUserId, AdjustmentRequest? request, CancellationToken cancellationToken)
     {

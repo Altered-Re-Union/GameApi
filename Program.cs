@@ -116,6 +116,8 @@ app.Use(async (httpContext, next) =>
     await next();
 });
 
+app.Use(NullByteGuard.InvokeAsync);
+
 // POST .../adjustment (below) is a privileged action -- correcting a
 // player's recorded wins/losses -- so it's gated on its own dedicated API
 // key rather than the "bga-game-history" scope every reader holds. Read
@@ -154,8 +156,8 @@ app.MapGet("/api/tournaments/{tournamentParentId:long}/players", (
 
 app.MapPost("/api/tournaments/{tournamentParentId:long}/players/{bgaUserId}/adjustment", (
     GameApiDbContext db, long tournamentParentId, string bgaUserId,
-    AdjustmentRequest? request, CancellationToken cancellationToken) =>
-    AdjustmentHandler.HandleAsync(db, tournamentParentId, bgaUserId, request, cancellationToken))
+    HttpRequest httpRequest, CancellationToken cancellationToken) =>
+    AdjustmentHandler.HandleHttpAsync(db, tournamentParentId, bgaUserId, httpRequest, cancellationToken))
     .RequireApiKey(adjustmentApiKey);
 
 app.MapGet("/api/tournament-decks", (

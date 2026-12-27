@@ -93,6 +93,20 @@ public sealed class TournamentsHandlerTests
     }
 
     [Fact]
+    public async Task IndexAsync_ReturnsEmptyPage_WhenPageOffsetOverflowsInt32()
+    {
+        using var db = NewInMemoryDb();
+        db.Tournaments.Add(new Tournament { TournamentParentId = 1, ComputedAt = DateTimeOffset.UtcNow });
+        await db.SaveChangesAsync();
+
+        var result = await TournamentsHandler.IndexAsync(db, new TournamentsQuery(null, null, null, Page: int.MaxValue, PageSize: 100), CancellationToken.None);
+
+        var ok = Assert.IsType<Ok<TournamentsResponse>>(result);
+        Assert.Empty(ok.Value!.Tournaments);
+        Assert.Equal(1, ok.Value.TotalCount);
+    }
+
+    [Fact]
     public async Task ModesAsync_ReturnsDistinctSortedModes()
     {
         using var db = NewInMemoryDb();

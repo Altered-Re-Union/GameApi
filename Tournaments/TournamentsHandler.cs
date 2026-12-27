@@ -27,15 +27,18 @@ public static class TournamentsHandler
         }
 
         var totalCount = await filtered.CountAsync(cancellationToken);
+        var offset = (long)(page - 1) * pageSize;
 
-        var tournaments = await filtered
-            .OrderByDescending(t => t.LastGameAt ?? t.ComputedAt)
-            .Skip((page - 1) * pageSize)
-            .Take(pageSize)
-            .Select(t => new TournamentSummary(
-                t.TournamentParentId, t.TournamentParentName, t.TotalGames, t.TotalPlayers,
-                t.Mode, t.LastGameAt, t.ComputedAt, t.RefreshedAt))
-            .ToListAsync(cancellationToken);
+        List<TournamentSummary> tournaments = offset >= totalCount || offset > int.MaxValue
+            ? []
+            : await filtered
+                .OrderByDescending(t => t.LastGameAt ?? t.ComputedAt)
+                .Skip((int)offset)
+                .Take(pageSize)
+                .Select(t => new TournamentSummary(
+                    t.TournamentParentId, t.TournamentParentName, t.TotalGames, t.TotalPlayers,
+                    t.Mode, t.LastGameAt, t.ComputedAt, t.RefreshedAt))
+                .ToListAsync(cancellationToken);
 
         return Results.Ok(new TournamentsResponse(tournaments, totalCount, page, pageSize));
     }

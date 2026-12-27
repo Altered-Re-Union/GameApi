@@ -39,6 +39,7 @@ public static class ArchivesHandler
     public const long MetadataAllowanceBytes = 64 * 1024;
 
     private static readonly JsonSerializerOptions MetadataJson = new(JsonSerializerDefaults.Web);
+    private static readonly KeyedAsyncLock UploadLocks = new();
 
     public static async Task<IResult> UploadAsync(
         HttpContext httpContext, GameApiDbContext db, IArchiveStore store, IOptions<ArchiveStorageOptions> options,
@@ -77,7 +78,7 @@ public static class ArchivesHandler
             // A body sent without a Content-Length that runs past the limit.
             return TooLarge(maxArchiveBytes, "The request is larger than an archive and its metadata may be.");
         }
-        catch (Exception e) when (e is InvalidDataException or BadHttpRequestException)
+        catch (Exception e) when (e is InvalidDataException or BadHttpRequestException || (e is IOException && !cancellationToken.IsCancellationRequested))
         {
             return Results.BadRequest(new { error = "The multipart body could not be read: " + e.Message });
         }
@@ -125,28 +126,24 @@ public static class ArchivesHandler
             await stream.ReadExactlyAsync(content, cancellationToken);
         }
 
-        if (!ArchiveMetadataValidation.LooksLikeZstd(content))
+        if (ArchiveMetadataValidation.ValidateArchive(content) is { } archiveError)
         {
-            return Results.BadRequest(new { error = "The archive must be zstd-compressed (<game id>.archive.jsonl.zst)." });
+            return Results.BadRequest(new { error = archiveError });
         }
 
         var gameId = metadata.Game!;
         var sha256 = Convert.ToHexStringLower(SHA256.HashData(content));
-
-        var existing = await db.GamesV2.AsNoTracking().FirstOrDefaultAsync(g => g.GameId == gameId, cancellationToken);
-        if (existing is not null)
-        {
-            return Resent(existing, sha256, log);
-        }
-
         var objectKey = ArchiveMetadataValidation.ObjectKeyOf(gameId);
-        // The object first, then the rows: a row always points at a stored object, and an upload that
-        // fails between the two leaves no row, so the server's retry writes both again.
-        await store.PutAsync(objectKey, content, cancellationToken);
+
+        // Serialize concurrent uploads for the same gameId: in-process via UploadLocks and across instances
+        // via PostgreSQL pg_advisory_xact_lock + uncommitted DB insert before S3 PutAsync. That way a losing
+        // 409 request can NEVER overwrite the winning archive in S3, and an S3 PutAsync failure rolls back
+        // the DB transaction cleanly so no row ever points at a missing object.
+        using var uploadGuard = await UploadLocks.AcquireAsync(gameId, cancellationToken);
 
         var result = metadata.Result!;
         var winner = result.Winner is { } w ? (short?)w.Team!.Value : null;
-        var game = new GameV2
+        GameV2 BuildGame() => new()
         {
             GameId = gameId,
             Mode = metadata.Mode!,
@@ -179,22 +176,71 @@ public static class ArchivesHandler
                 Deck = EncodeDeck(s.Deck, gameId, i, log),
             }).ToList(),
         };
-        db.GamesV2.Add(game);
-        try
+
+        GameV2 game;
+        if (db.Database.IsRelational())
         {
-            await db.SaveChangesAsync(cancellationToken);
-        }
-        catch (DbUpdateException)
-        {
-            // The same game sent twice at once: the other request stored it first.
-            db.ChangeTracker.Clear();
-            var stored = await db.GamesV2.AsNoTracking().FirstOrDefaultAsync(g => g.GameId == gameId, cancellationToken);
-            if (stored is null)
+            await using var tx = await db.Database.BeginTransactionAsync(cancellationToken);
+            if (db.Database.IsNpgsql())
             {
-                throw;
+                var lockKey = "gameapi:archive:" + gameId;
+                await db.Database.ExecuteSqlAsync($"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", cancellationToken);
             }
 
-            return Resent(stored, sha256, log);
+            var existing = await db.GamesV2.AsNoTracking().FirstOrDefaultAsync(g => g.GameId == gameId, cancellationToken);
+            if (existing is not null)
+            {
+                return Resent(existing, sha256, log);
+            }
+
+            game = BuildGame();
+            db.GamesV2.Add(game);
+            try
+            {
+                await db.SaveChangesAsync(cancellationToken);
+            }
+            catch (DbUpdateException)
+            {
+                await tx.RollbackAsync(cancellationToken);
+                db.ChangeTracker.Clear();
+                var stored = await db.GamesV2.AsNoTracking().FirstOrDefaultAsync(g => g.GameId == gameId, cancellationToken);
+                if (stored is null)
+                {
+                    throw;
+                }
+
+                return Resent(stored, sha256, log);
+            }
+
+            await store.PutAsync(objectKey, content, cancellationToken);
+            await tx.CommitAsync(cancellationToken);
+        }
+        else
+        {
+            var existing = await db.GamesV2.AsNoTracking().FirstOrDefaultAsync(g => g.GameId == gameId, cancellationToken);
+            if (existing is not null)
+            {
+                return Resent(existing, sha256, log);
+            }
+
+            game = BuildGame();
+            await store.PutAsync(objectKey, content, cancellationToken);
+            db.GamesV2.Add(game);
+            try
+            {
+                await db.SaveChangesAsync(cancellationToken);
+            }
+            catch (DbUpdateException)
+            {
+                db.ChangeTracker.Clear();
+                var stored = await db.GamesV2.AsNoTracking().FirstOrDefaultAsync(g => g.GameId == gameId, cancellationToken);
+                if (stored is null)
+                {
+                    throw;
+                }
+
+                return Resent(stored, sha256, log);
+            }
         }
 
         log.LogInformation("Stored game {GameId} ({SizeBytes} bytes)", gameId, game.ArchiveSizeBytes);
@@ -219,14 +265,17 @@ public static class ArchivesHandler
         }
 
         var totalCount = await games.CountAsync(cancellationToken);
-        var rows = await games
-            .Include(g => g.Players)
-            .OrderByDescending(g => g.EndedAt)
-            .ThenBy(g => g.GameId)
-            .Skip((page - 1) * pageSize)
-            .Take(pageSize)
-            .AsNoTracking()
-            .ToListAsync(cancellationToken);
+        var offset = (long)(page - 1) * pageSize;
+        List<GameV2> rows = offset >= totalCount || offset > int.MaxValue
+            ? []
+            : await games
+                .Include(g => g.Players)
+                .OrderByDescending(g => g.EndedAt)
+                .ThenBy(g => g.GameId)
+                .Skip((int)offset)
+                .Take(pageSize)
+                .AsNoTracking()
+                .ToListAsync(cancellationToken);
 
         return Results.Ok(new ArchiveListResponse(rows.Select(SummaryOf).ToList(), totalCount, page, pageSize));
     }
@@ -335,6 +384,82 @@ public static class ArchivesHandler
 
     private static DateTimeOffset? DateOf(long? unixMilliseconds) =>
         unixMilliseconds is { } ms ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : null;
+
+    /// <summary>Ref-counted per-key async mutex that evicts and disposes entries once no waiter or holder remains.</summary>
+    private sealed class KeyedAsyncLock
+    {
+        private sealed class Entry
+        {
+            public readonly SemaphoreSlim Gate = new(1, 1);
+            public int RefCount;
+        }
+
+        private readonly object _sync = new();
+        private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+
+        public async Task<IDisposable> AcquireAsync(string key, CancellationToken ct)
+        {
+            Entry entry;
+            lock (_sync)
+            {
+                if (!_entries.TryGetValue(key, out entry!))
+                {
+                    entry = new Entry();
+                    _entries[key] = entry;
+                }
+                entry.RefCount++;
+            }
+
+            try
+            {
+                await entry.Gate.WaitAsync(ct);
+            }
+            catch
+            {
+                ReleaseEntry(key, entry, releaseGate: false);
+                throw;
+            }
+
+            return new Releaser(this, key, entry);
+        }
+
+        private void ReleaseEntry(string key, Entry entry, bool releaseGate)
+        {
+            if (releaseGate)
+            {
+                entry.Gate.Release();
+            }
+
+            var shouldDispose = false;
+            lock (_sync)
+            {
+                entry.RefCount--;
+                if (entry.RefCount == 0)
+                {
+                    _entries.Remove(key);
+                    shouldDispose = true;
+                }
+            }
+
+            if (shouldDispose)
+            {
+                entry.Gate.Dispose();
+            }
+        }
+
+        private sealed class Releaser(KeyedAsyncLock owner, string key, Entry entry) : IDisposable
+        {
+            private int _disposed;
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                {
+                    owner.ReleaseEntry(key, entry, releaseGate: true);
+                }
+            }
+        }
+    }
 }
 
 public sealed record ArchivesQuery(int Page = 1, int PageSize = ArchivesHandler.DefaultPageSize, string? Account = null);

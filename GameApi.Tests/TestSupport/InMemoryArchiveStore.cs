@@ -10,13 +10,19 @@ public sealed class InMemoryArchiveStore : IArchiveStore
 
     public int Puts;
 
+    public Func<string, CancellationToken, Task>? OnBeforePutAsync { get; set; }
+
     public bool IsConfigured => true;
 
-    public Task PutAsync(string key, ReadOnlyMemory<byte> content, CancellationToken cancellationToken)
+    public async Task PutAsync(string key, ReadOnlyMemory<byte> content, CancellationToken cancellationToken)
     {
+        if (OnBeforePutAsync is { } hook)
+        {
+            await hook(key, cancellationToken);
+        }
+
         Interlocked.Increment(ref Puts);
         Objects[key] = content.ToArray();
-        return Task.CompletedTask;
     }
 
     public Task<Stream?> OpenReadAsync(string key, CancellationToken cancellationToken) =>
