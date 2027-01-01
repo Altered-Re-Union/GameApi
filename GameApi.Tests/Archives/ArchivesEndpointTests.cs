@@ -1,6 +1,8 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -11,6 +13,7 @@ using GameApi.Data.Entities;
 using GameApi.Tests.TestSupport;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using ZstdSharp;
 
 namespace GameApi.Tests.Archives;
 
@@ -226,6 +229,85 @@ public sealed class ArchivesEndpointTests : IAsyncLifetime
         Assert.Contains("two games share this id", (await other.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
         Assert.Equal(first, _factory.ArchiveStore.Objects["g1.archive.jsonl.zst"]);
         Assert.Equal(1, _factory.ArchiveStore.Puts);
+    }
+
+    [Fact]
+    public async Task Upload_ConcurrentDifferentPayloads_NeverCorruptsStoredArchiveOrSha256()
+    {
+        _factory.ArchiveStore.OnBeforePutAsync = async (_, ct) => await Task.Delay(15, ct);
+        try
+        {
+            var client = GameServer();
+            for (var round = 0; round < 5; round++)
+            {
+                var gameId = $"race-{round}";
+                var payloadA = Archive(seed: round * 2 + 1, size: 20 * 1024);
+                var payloadB = Archive(seed: round * 2 + 2, size: 20 * 1024);
+                var putsBefore = _factory.ArchiveStore.Puts;
+
+                var t1 = client.PostAsync("/api/archives", Upload(Metadata(gameId), payloadA));
+                var t2 = client.PostAsync("/api/archives", Upload(Metadata(gameId), payloadB));
+                var responses = await Task.WhenAll(t1, t2);
+
+                var codes = responses.Select(r => r.StatusCode).OrderBy(c => c).ToArray();
+                Assert.Equal([HttpStatusCode.Created, HttpStatusCode.Conflict], codes);
+                Assert.Equal(putsBefore + 1, _factory.ArchiveStore.Puts);
+
+                var dbGame = await StoredGame(gameId);
+                var downloaded = await (await client.GetAsync($"/api/archives/{gameId}")).Content.ReadAsByteArrayAsync();
+                var downloadedSha = Convert.ToHexStringLower(SHA256.HashData(downloaded));
+                Assert.Equal(dbGame.ArchiveSha256, downloadedSha);
+                Assert.Equal(dbGame.ArchiveSizeBytes, downloaded.Length);
+            }
+        }
+        finally
+        {
+            _factory.ArchiveStore.OnBeforePutAsync = null;
+        }
+    }
+
+    [Fact]
+    public async Task Upload_ConcurrentIdenticalPayloads_StoresOnceAndReturns201And200s()
+    {
+        var client = GameServer();
+        var payload = Archive(seed: 42, size: 4096);
+        var tasks = Enumerable.Range(0, 5)
+            .Select(_ => client.PostAsync("/api/archives", Upload(Metadata("same-race"), payload)))
+            .ToArray();
+        var responses = await Task.WhenAll(tasks);
+
+        Assert.Equal(1, responses.Count(r => r.StatusCode == HttpStatusCode.Created));
+        Assert.Equal(4, responses.Count(r => r.StatusCode == HttpStatusCode.OK));
+        Assert.Equal(1, _factory.ArchiveStore.Puts);
+    }
+
+    [Fact]
+    public async Task Upload_RejectsCorruptZstdFrame_DecompressionBomb_AndNonHeaderNdjson()
+    {
+        var client = GameServer();
+
+        // 1. Corrupt zstd frame with valid 4-byte magic.
+        byte[] corrupt = [0x28, 0xB5, 0x2F, 0xFD, 0xDE, 0xAD, 0xBE, 0xEF];
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsync("/api/archives", Upload(Metadata("gcorrupt"), corrupt))).StatusCode);
+
+        // 2. 50 MiB zero-byte decompression bomb (compresses to ~2 KB, well under 200 KB compressed limit).
+        byte[] bomb;
+        using (var compressor = new Compressor(3))
+        {
+            bomb = compressor.Wrap(new byte[50 * 1024 * 1024]).ToArray();
+        }
+        Assert.True(bomb.Length < MaxArchiveBytes);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsync("/api/archives", Upload(Metadata("gbomb"), bomb))).StatusCode);
+
+        // 3. Valid zstd stream whose first line is not a header JSON object.
+        byte[] badNdjson;
+        using (var compressor = new Compressor(3))
+        {
+            badNdjson = compressor.Wrap(Encoding.UTF8.GetBytes("{\"type\":\"step\"}\n")).ToArray();
+        }
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsync("/api/archives", Upload(Metadata("gbadjson"), badNdjson))).StatusCode);
+
+        Assert.Empty(_factory.ArchiveStore.Objects);
     }
 
     // --- POST /api/archives: the size limit ---------------------------------
@@ -482,6 +564,29 @@ public sealed class ArchivesEndpointTests : IAsyncLifetime
         Assert.Equal(["g0"], list.Games.Select(g => g.Game));
     }
 
+    [Theory]
+    [InlineData(2147483647, 100)]
+    [InlineData(50000000, 50)]
+    public async Task List_OverflowPage_ReturnsEmptyOkPage(int page, int pageSize)
+    {
+        await Store("g0", endedAt: 1767226555000, Alice, Bob);
+
+        var response = await Lobby().GetAsync($"/api/archives?page={page}&pageSize={pageSize}");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var list = await response.Content.ReadFromJsonAsync<ArchiveListResponse>();
+        Assert.NotNull(list);
+        Assert.Equal(1, list.TotalCount);
+        Assert.Empty(list.Games);
+    }
+
+    [Fact]
+    public async Task Archives_RejectsNullBytes_InQuery()
+    {
+        Assert.Equal(HttpStatusCode.BadRequest, (await Lobby().GetAsync("/api/archives?account=%00")).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Lobby().GetAsync("/api/archives?account=alice%00bob")).StatusCode);
+    }
+
     // --- GET /api/archives/{gameId} ----------------------------------------
 
     [Fact]
@@ -582,16 +687,35 @@ public sealed class ArchivesEndpointTests : IAsyncLifetime
         };
     }
 
-    /// <summary>Bytes that start as a zstd frame does: the store keeps them as they are, it never decompresses.</summary>
-    private static byte[] Archive(int seed = 0, int size = 256)
+    /// <summary>Valid zstd-compressed NDJSON archive starting with a header line, optionally padded to an exact compressed size via an RFC 8878 skippable frame.</summary>
+    private static byte[] Archive(int seed = 0, int? size = null)
     {
-        var bytes = new byte[size];
-        new Random(seed).NextBytes(bytes);
-        bytes[0] = 0x28;
-        bytes[1] = 0xB5;
-        bytes[2] = 0x2F;
-        bytes[3] = 0xFD;
-        return bytes;
+        var payload = Encoding.UTF8.GetBytes($"{{\"type\":\"header\",\"format\":\"1.0\",\"seed\":{seed}}}\n{{\"type\":\"end\",\"status\":\"finished\"}}\n");
+        byte[] compressed;
+        using (var compressor = new Compressor(3))
+        {
+            compressed = compressor.Wrap(payload).ToArray();
+        }
+
+        if (size is not { } targetSize)
+        {
+            return compressed;
+        }
+
+        if (targetSize < compressed.Length + 8)
+        {
+            throw new ArgumentOutOfRangeException(nameof(size), $"targetSize ({targetSize}) must be at least {compressed.Length + 8}.");
+        }
+
+        var result = new byte[targetSize];
+        Buffer.BlockCopy(compressed, 0, result, 0, compressed.Length);
+        var padOffset = compressed.Length;
+        var padDataLen = targetSize - compressed.Length - 8;
+        // RFC 8878 §3.1.2 skippable frame (magic 0x184D2A50 little-endian + 4-byte LE payload length + payload).
+        BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(padOffset, 4), 0x184D2A50u);
+        BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(padOffset + 4, 4), (uint)padDataLen);
+        new Random(seed).NextBytes(result.AsSpan(padOffset + 8, padDataLen));
+        return result;
     }
 
     private static MultipartFormDataContent Upload(JsonObject metadata, byte[] archive)

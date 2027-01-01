@@ -17,17 +17,24 @@ builder.Services.AddDbContext<GameApiDbContext>(options =>
         ?? throw new InvalidOperationException("ConnectionStrings:gameapidb is not configured.")));
 
 // The consolidation worker's only outbound dependency: altered-bga-api's raw
-// game feed. BaseUrl/ApiKey are read once at startup -- unlike some routes in
-// that gateway, there's no reason to defer this, the worker needs both to do
-// anything at all. This is a plain API key (AlteredBgaApi:ApiKey, matching
-// bga-api's own ApiKeys:GameSync) -- bga-api authenticates every internal
-// consumer with its own static secret, not AlteredAuth.
-var bgaApiBaseUrl = builder.Configuration["AlteredBgaApi:BaseUrl"]
-    ?? throw new InvalidOperationException("AlteredBgaApi:BaseUrl is not configured.");
-var bgaApiKey = builder.Configuration["AlteredBgaApi:ApiKey"]
-    ?? throw new InvalidOperationException("AlteredBgaApi:ApiKey is not configured.");
-builder.Services.AddHttpClient(GameSyncClientRegistration.HttpClientName, client =>
-    GameSyncClientRegistration.Configure(client, bgaApiBaseUrl, bgaApiKey));
+// game feed. BaseUrl is optional: when blank/unset (e.g. local dev without
+// altered-bga-api), ConsolidationWorker logs once and exits cleanly without
+// creating this client. This is a plain API key (AlteredBgaApi:ApiKey,
+// matching bga-api's own ApiKeys:GameSync) -- bga-api authenticates every
+// internal consumer with its own static secret, not AlteredAuth.
+builder.Services.AddHttpClient(GameSyncClientRegistration.HttpClientName, (sp, client) =>
+{
+    var config = sp.GetRequiredService<IConfiguration>();
+    var bgaApiBaseUrl = config["AlteredBgaApi:BaseUrl"]?.Trim();
+    if (string.IsNullOrEmpty(bgaApiBaseUrl))
+    {
+        throw new InvalidOperationException("AlteredBgaApi:BaseUrl is not configured.");
+    }
+
+    var bgaApiKey = config["AlteredBgaApi:ApiKey"]
+        ?? throw new InvalidOperationException("AlteredBgaApi:ApiKey is not configured.");
+    GameSyncClientRegistration.Configure(client, bgaApiBaseUrl, bgaApiKey);
+});
 
 // Deckfmt tables published by CardApi (Deckfmt:ManifestUrl): new sets without a redeploy. See DeckfmtTablesRefresher.
 builder.Services.TryAddSingleton(TimeProvider.System);
@@ -95,6 +102,22 @@ app.Services.GetRequiredService<IArchiveStore>();
 app.UseAuthentication();
 app.UseAuthorization();
 
+// Enforce static per-consumer API keys before endpoint execution so parameter and
+// JSON body binding never run on unauthenticated requests (malformed JSON returns 401, not 400).
+app.Use(async (httpContext, next) =>
+{
+    if (httpContext.GetEndpoint()?.Metadata.GetMetadata<RequiredApiKeyMetadata>() is { } required
+        && !ApiKeyAuth.Matches(ApiKeyAuth.PresentedBearerKey(httpContext), required.ExpectedKey))
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status401Unauthorized;
+        return;
+    }
+
+    await next();
+});
+
+app.Use(NullByteGuard.InvokeAsync);
+
 // POST .../adjustment (below) is a privileged action -- correcting a
 // player's recorded wins/losses -- so it's gated on its own dedicated API
 // key rather than the "bga-game-history" scope every reader holds. Read
@@ -131,74 +154,37 @@ app.MapGet("/api/tournaments/{tournamentParentId:long}/players", (
     TournamentsHandler.PlayersAsync(db, tournamentParentId, cancellationToken))
     .RequireAuthorization("BgaGameHistory");
 
-app.MapPost("/api/tournaments/{tournamentParentId:long}/players/{bgaUserId}/adjustment", async (
-    HttpContext httpContext, GameApiDbContext db, long tournamentParentId, string bgaUserId,
-    AdjustmentRequest? request, CancellationToken cancellationToken) =>
-{
-    if (!ApiKeyAuth.Matches(PresentedBearerKey(httpContext), adjustmentApiKey))
-    {
-        return Results.Unauthorized();
-    }
+app.MapPost("/api/tournaments/{tournamentParentId:long}/players/{bgaUserId}/adjustment", (
+    GameApiDbContext db, long tournamentParentId, string bgaUserId,
+    HttpRequest httpRequest, CancellationToken cancellationToken) =>
+    AdjustmentHandler.HandleHttpAsync(db, tournamentParentId, bgaUserId, httpRequest, cancellationToken))
+    .RequireApiKey(adjustmentApiKey);
 
-    return await AdjustmentHandler.HandleAsync(db, tournamentParentId, bgaUserId, request, cancellationToken);
-});
+app.MapGet("/api/tournament-decks", (
+    GameApiDbContext db, [AsParameters] TournamentDecksQuery query, CancellationToken cancellationToken) =>
+    TournamentDecksHandler.HandleAsync(db, query, cancellationToken))
+    .RequireApiKey(deckApiKey);
 
-app.MapGet("/api/tournament-decks", async (
-    HttpContext httpContext, GameApiDbContext db, [AsParameters] TournamentDecksQuery query, CancellationToken cancellationToken) =>
-{
-    if (!ApiKeyAuth.Matches(PresentedBearerKey(httpContext), deckApiKey))
-    {
-        return Results.Unauthorized();
-    }
-
-    return await TournamentDecksHandler.HandleAsync(db, query, cancellationToken);
-});
-
-app.MapPost("/api/archives", async (
+app.MapPost("/api/archives", (
     HttpContext httpContext, GameApiDbContext db, IArchiveStore store,
     Microsoft.Extensions.Options.IOptions<ArchiveStorageOptions> options, TimeProvider time, ILoggerFactory loggerFactory,
     CancellationToken cancellationToken) =>
-{
-    if (!ApiKeyAuth.Matches(PresentedBearerKey(httpContext), gameServerApiKey))
-    {
-        return Results.Unauthorized();
-    }
+    ArchivesHandler.UploadAsync(httpContext, db, store, options, time, loggerFactory, cancellationToken))
+    .RequireApiKey(gameServerApiKey);
 
-    return await ArchivesHandler.UploadAsync(httpContext, db, store, options, time, loggerFactory, cancellationToken);
-});
-
-app.MapGet("/api/archives", async (
-    HttpContext httpContext, GameApiDbContext db, IArchiveStore store,
+app.MapGet("/api/archives", (
+    GameApiDbContext db, IArchiveStore store,
     [AsParameters] ArchivesQuery query, CancellationToken cancellationToken) =>
-{
-    if (!ApiKeyAuth.Matches(PresentedBearerKey(httpContext), lobbyApiKey))
-    {
-        return Results.Unauthorized();
-    }
+    ArchivesHandler.ListAsync(db, store, query, cancellationToken))
+    .RequireApiKey(lobbyApiKey);
 
-    return await ArchivesHandler.ListAsync(db, store, query, cancellationToken);
-});
-
-app.MapGet("/api/archives/{gameId}", async (
-    HttpContext httpContext, GameApiDbContext db, IArchiveStore store, string gameId,
+app.MapGet("/api/archives/{gameId}", (
+    GameApiDbContext db, IArchiveStore store, string gameId,
     ILoggerFactory loggerFactory, CancellationToken cancellationToken) =>
-{
-    if (!ApiKeyAuth.Matches(PresentedBearerKey(httpContext), gameServerApiKey))
-    {
-        return Results.Unauthorized();
-    }
-
-    return await ArchivesHandler.DownloadAsync(db, store, gameId, loggerFactory, cancellationToken);
-});
+    ArchivesHandler.DownloadAsync(db, store, gameId, loggerFactory, cancellationToken))
+    .RequireApiKey(gameServerApiKey);
 
 app.Run();
-
-static string? PresentedBearerKey(HttpContext httpContext)
-{
-    const string bearerPrefix = "Bearer ";
-    var header = httpContext.Request.Headers.Authorization.ToString();
-    return header.StartsWith(bearerPrefix, StringComparison.Ordinal) ? header[bearerPrefix.Length..] : null;
-}
 
 // Makes the top-level statements' implicit Program class public so
 // WebApplicationFactory<Program> can host it from GameApi.Tests.

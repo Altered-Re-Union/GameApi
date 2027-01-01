@@ -1,11 +1,16 @@
+using System.Buffers.Text;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using GameApi.Data;
 using GameApi.Data.Entities;
+using GameApi.Security;
 using GameApi.Tests.TestSupport;
+using GameApi.Tournaments;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -112,6 +117,218 @@ public sealed class TournamentsEndpointTests : IAsyncLifetime
             new { winsAdjustment = 1, lossesAdjustment = 0, note = "test" });
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("wrong-key")]
+    public async Task PostAdjustment_ReturnsUnauthorized_BeforeDeserializingMalformedJson_WhenUnauthenticated(string? presentedKey)
+    {
+        var client = _factory.CreateClient();
+        if (presentedKey is not null)
+        {
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", presentedKey);
+        }
+
+        using var content = new StringContent("{bad", System.Text.Encoding.UTF8, "application/json");
+        var response = await client.PostAsync("/api/tournaments/500/players/p1/adjustment", content);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task PostAdjustment_ReturnsUnauthorized_BeforeDeserializingMalformedJson_WhenJwtIsPresented()
+    {
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", JwtTokenHelper.GenerateToken());
+
+        using var content = new StringContent("{bad", System.Text.Encoding.UTF8, "application/json");
+        var response = await client.PostAsync("/api/tournaments/500/players/p1/adjustment", content);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task PostAdjustment_ReturnsBadRequest_ForMalformedJson_WhenAdjustmentApiKeyIsPresented()
+    {
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _factory.AdjustmentApiKey);
+
+        using var content = new StringContent("{bad", System.Text.Encoding.UTF8, "application/json");
+        var response = await client.PostAsync("/api/tournaments/500/players/p1/adjustment", content);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("wrong-key")]
+    public async Task PostAdjustment_ReturnsUnauthorized_Before415_WhenWrongContentTypeAndUnauthenticated(string? presentedKey)
+    {
+        var client = _factory.CreateClient();
+        if (presentedKey is not null)
+        {
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", presentedKey);
+        }
+
+        using var textContent = new StringContent("plain text", Encoding.UTF8, "text/plain");
+        var textResp = await client.PostAsync("/api/tournaments/500/players/p1/adjustment", textContent);
+        Assert.Equal(HttpStatusCode.Unauthorized, textResp.StatusCode);
+
+        using var noContentType = new ByteArrayContent([]);
+        var emptyResp = await client.PostAsync("/api/tournaments/500/players/p1/adjustment", noContentType);
+        Assert.Equal(HttpStatusCode.Unauthorized, emptyResp.StatusCode);
+    }
+
+    [Fact]
+    public async Task PostAdjustment_ReturnsUnauthorized_Before415_WhenJwtPresentedWithWrongContentType()
+    {
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", JwtTokenHelper.GenerateToken());
+
+        using var textContent = new StringContent("plain text", Encoding.UTF8, "text/plain");
+        var response = await client.PostAsync("/api/tournaments/500/players/p1/adjustment", textContent);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task PostAdjustment_ReturnsUnsupportedMediaType_WhenAuthenticatedWithWrongContentType()
+    {
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _factory.AdjustmentApiKey);
+
+        using var textContent = new StringContent("plain text", Encoding.UTF8, "text/plain");
+        var response = await client.PostAsync("/api/tournaments/500/players/p1/adjustment", textContent);
+
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task NullBytes_AreRejectedWith400_AfterAuthAcrossTournamentEndpoints()
+    {
+        await SeedAsync(db =>
+        {
+            db.PlayerTournaments.Add(new PlayerTournament { TournamentParentId = 500, BgaUserId = "p1" });
+        });
+
+        // Unauthenticated request with null byte still returns 401 before input validation.
+        using (var unauthBody = new StringContent("""{"winsAdjustment":1,"lossesAdjustment":0,"note":"a\u0000b"}""", Encoding.UTF8, "application/json"))
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, (await _factory.CreateClient().PostAsync("/api/tournaments/500/players/p1/adjustment", unauthBody)).StatusCode);
+        }
+
+        // Query null byte on GET /api/tournaments
+        var reader = _factory.CreateClient();
+        reader.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", JwtTokenHelper.GenerateToken());
+        Assert.Equal(HttpStatusCode.BadRequest, (await reader.GetAsync("/api/tournaments?mode=%00")).StatusCode);
+
+        // Decoded base64url cursor containing \u0000 on GET /api/tournament-decks
+        var cursorJson = Encoding.UTF8.GetBytes("""{"c":"2026-11-12T20:05:00.0000000Z","t":1,"u":"bad\u0000user"}""");
+        var nullCursor = Base64Url.EncodeToString(cursorJson);
+        Assert.Equal(HttpStatusCode.BadRequest, (await DeckApiClient().GetAsync($"/api/tournament-decks?after={nullCursor}")).StatusCode);
+
+        // JSON \u0000 and raw NUL byte on POST /adjustment
+        var adjClient = _factory.CreateClient();
+        adjClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _factory.AdjustmentApiKey);
+        using (var nullJson = new StringContent("""{"winsAdjustment":1,"lossesAdjustment":0,"note":"a\u0000b"}""", Encoding.UTF8, "application/json"))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, (await adjClient.PostAsync("/api/tournaments/500/players/p1/adjustment", nullJson)).StatusCode);
+        }
+        using (var rawNullJson = new ByteArrayContent(Encoding.UTF8.GetBytes("{\"winsAdjustment\":1,\"lossesAdjustment\":0,\"note\":\"a\0b\"}")))
+        {
+            rawNullJson.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            Assert.Equal(HttpStatusCode.BadRequest, (await adjClient.PostAsync("/api/tournaments/500/players/p1/adjustment", rawNullJson)).StatusCode);
+        }
+
+        // Half of a surrogate pair and broken UTF-8 made the JSON reader throw in the guard itself: 400, not 500.
+        foreach (byte[] bytes in new byte[][]
+        {
+            [.. "{\"winsAdjustment\":1,\"lossesAdjustment\":0,\"note\":\"\\ud800\"}"u8],
+            [.. "{\"winsAdjustment\":1,\"lossesAdjustment\":0,\"note\":\""u8, 0xFF, .. "\"}"u8],
+        })
+        {
+            using var invalid = new ByteArrayContent(bytes);
+            invalid.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            Assert.Equal(HttpStatusCode.BadRequest, (await adjClient.PostAsync("/api/tournaments/500/players/p1/adjustment", invalid)).StatusCode);
+        }
+
+        // Literal escaped text "\\u0000" (not a NUL char) must NOT be falsely rejected!
+        using (var literalBackslash = new StringContent("""{"winsAdjustment":1,"lossesAdjustment":0,"note":"literal \\u0000 text"}""", Encoding.UTF8, "application/json"))
+        {
+            Assert.Equal(HttpStatusCode.OK, (await adjClient.PostAsync("/api/tournaments/500/players/p1/adjustment", literalBackslash)).StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task NullByteGuard_RejectsNullBytesInRouteValuesAndPathDirectly()
+    {
+        var routeCtx = new DefaultHttpContext();
+        routeCtx.RequestServices = _factory.Services;
+        routeCtx.Request.RouteValues["bgaUserId"] = "p1\0x";
+        var nextCalled = false;
+        await NullByteGuard.InvokeAsync(routeCtx, _ => { nextCalled = true; return Task.CompletedTask; });
+        Assert.False(nextCalled);
+        Assert.Equal(StatusCodes.Status400BadRequest, routeCtx.Response.StatusCode);
+
+        var pathCtx = new DefaultHttpContext();
+        pathCtx.RequestServices = _factory.Services;
+        pathCtx.Request.Path = new PathString("/api/archives/g1\0x");
+        await NullByteGuard.InvokeAsync(pathCtx, _ => { nextCalled = true; return Task.CompletedTask; });
+        Assert.False(nextCalled);
+        Assert.Equal(StatusCodes.Status400BadRequest, pathCtx.Response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(2147483647, 100)]
+    [InlineData(110000000, 20)]
+    public async Task GetTournaments_OverflowPage_ReturnsEmptyOkPage(int page, int pageSize)
+    {
+        await SeedAsync(db =>
+        {
+            db.Tournaments.Add(new Tournament { TournamentParentId = 1, ComputedAt = T0 });
+        });
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", JwtTokenHelper.GenerateToken());
+
+        var response = await client.GetAsync($"/api/tournaments?page={page}&pageSize={pageSize}");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var payload = await response.Content.ReadFromJsonAsync<TournamentsResponse>();
+        Assert.NotNull(payload);
+        Assert.Equal(1, payload.TotalCount);
+        Assert.Empty(payload.Tournaments);
+    }
+
+    [Fact]
+    public async Task GetTournaments_PagesThroughTies_WithoutSkippingOrRepeating()
+    {
+        await SeedAsync(db =>
+        {
+            foreach (var id in new long[] { 3, 1, 5, 2, 4 })
+            {
+                db.Tournaments.Add(new Tournament { TournamentParentId = id, ComputedAt = T0, LastGameAt = T0 });
+            }
+        });
+        var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", JwtTokenHelper.GenerateToken());
+
+        var ids = new List<long>();
+        for (var page = 1; page <= 3; page++)
+        {
+            var payload = await client.GetFromJsonAsync<TournamentsResponse>($"/api/tournaments?page={page}&pageSize=2");
+            ids.AddRange(payload!.Tournaments.Select(t => t.TournamentParentId));
+        }
+
+        Assert.Equal([5, 4, 3, 2, 1], ids);
+    }
+
+    [Fact]
+    public async Task GetTournamentDecks_ReturnsUnauthorized_BeforeBindingMalformedQuery_WhenUnauthenticated()
+    {
+        var response = await _factory.CreateClient().GetAsync("/api/tournament-decks?pageSize=notanint");
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
 
     [Fact]

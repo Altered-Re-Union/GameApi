@@ -1,4 +1,6 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
+using ZstdSharp;
 
 namespace GameApi.Archives;
 
@@ -47,6 +49,8 @@ public static partial class ArchiveMetadataValidation
     public const string Finished = "finished";
     public const int MaxTextLength = 128;
     public const int MaxDeckLength = 16 * 1024;
+    public const int MaxUncompressedArchiveBytes = 16 * 1024 * 1024;
+    public const int MaxHeaderLineBytes = 2 * 1024 * 1024;
 
     private static readonly string[] Statuses = [Finished, "abandoned", "voided"];
 
@@ -62,6 +66,104 @@ public static partial class ArchiveMetadataValidation
     public static string ObjectKeyOf(string gameId) => gameId + ".archive.jsonl.zst";
 
     public static bool LooksLikeZstd(ReadOnlySpan<byte> content) => content.StartsWith(ZstdMagic);
+
+    /// <summary>
+    /// Validates that <paramref name="content"/> is a complete, non-corrupt zstd stream whose
+    /// uncompressed size stays within <paramref name="maxUncompressedBytes"/> and whose first NDJSON
+    /// line is a valid JSON object with <c>"type": "header"</c>. Returns null when valid, or an error message.
+    /// </summary>
+    public static string? ValidateArchive(ReadOnlySpan<byte> content, int maxUncompressedBytes = MaxUncompressedArchiveBytes)
+    {
+        if (!LooksLikeZstd(content))
+        {
+            return "The archive must be zstd-compressed (<game id>.archive.jsonl.zst).";
+        }
+
+        long totalUncompressed = 0;
+        var headerLine = new MemoryStream();
+        var headerComplete = false;
+        var chunk = new byte[16 * 1024];
+
+        try
+        {
+            using var input = new MemoryStream(content.ToArray(), writable: false);
+            using var decompressor = new DecompressionStream(input);
+
+            while (true)
+            {
+                var read = decompressor.Read(chunk, 0, chunk.Length);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                totalUncompressed += read;
+                if (totalUncompressed > maxUncompressedBytes)
+                {
+                    return $"The archive decompresses beyond the maximum allowed size ({maxUncompressedBytes} bytes).";
+                }
+
+                if (!headerComplete)
+                {
+                    var span = chunk.AsSpan(0, read);
+                    var nl = span.IndexOf((byte)'\n');
+                    var toAppend = nl >= 0 ? nl : read;
+                    if (headerLine.Length + toAppend > MaxHeaderLineBytes)
+                    {
+                        return "The archive header line exceeds the maximum allowed size.";
+                    }
+
+                    if (toAppend > 0)
+                    {
+                        headerLine.Write(chunk, 0, toAppend);
+                    }
+
+                    if (nl >= 0)
+                    {
+                        headerComplete = true;
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is ZstdException or InvalidDataException or IOException)
+        {
+            return "The archive is not a valid zstd stream.";
+        }
+
+        if (totalUncompressed == 0 || headerLine.Length == 0)
+        {
+            return "The archive must contain an NDJSON header line.";
+        }
+
+        var lineSpan = headerLine.GetBuffer().AsSpan(0, (int)headerLine.Length);
+        if (lineSpan.Length > 0 && lineSpan[^1] == (byte)'\r')
+        {
+            lineSpan = lineSpan[..^1];
+        }
+
+        if (lineSpan.IsEmpty)
+        {
+            return "The archive must start with a non-empty NDJSON header line.";
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(lineSpan.ToArray());
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("type", out var typeProp)
+                || typeProp.ValueKind != JsonValueKind.String
+                || !string.Equals(typeProp.GetString(), "header", StringComparison.Ordinal))
+            {
+                return "The archive's first NDJSON line must be a JSON object with \"type\": \"header\".";
+            }
+        }
+        catch (JsonException)
+        {
+            return "The archive's first NDJSON line is not valid JSON.";
+        }
+
+        return null;
+    }
 
     /// <summary>How many seats a mode has: 2 in 1v1, 4 in 2v2.</summary>
     public static int SeatsOf(string mode) => mode == TwoVsTwo ? 4 : 2;

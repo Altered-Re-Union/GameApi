@@ -13,6 +13,7 @@ namespace GameApi.Consolidation;
 public sealed class ConsolidationWorker(
     IServiceScopeFactory scopeFactory,
     IHttpClientFactory httpClientFactory,
+    IConfiguration configuration,
     IOptions<ConsolidationOptions> options,
     ILogger<ConsolidationWorker> logger) : BackgroundService
 {
@@ -21,6 +22,13 @@ public sealed class ConsolidationWorker(
         var config = options.Value;
         if (!config.Enabled)
         {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(configuration["AlteredBgaApi:BaseUrl"]))
+        {
+            logger.LogInformation(
+                "AlteredBgaApi:BaseUrl is not configured; BGA consolidation worker disabled.");
             return;
         }
 

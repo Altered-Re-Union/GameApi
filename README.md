@@ -200,8 +200,8 @@ pulling or adding a migration, run `docker compose up -d --build migrations` (or
 `docker compose down -v` deletes the database and the bucket's contents.
 
 The consolidation worker also polls `altered-bga-api` (`AlteredBgaApi:BaseUrl`, `AlteredBgaApi:ApiKey`
-matching its `ApiKeys:GameSync`). Without one running locally, start GameApi with
-`$env:Consolidation__Enabled='false'` to keep it quiet. In Development the game server's key is
+matching its `ApiKeys:GameSync`). Without one running locally, leave `AlteredBgaApi__BaseUrl` empty
+(or set `$env:Consolidation__Enabled='false'`) to disable the worker cleanly. In Development the game server's key is
 `dev-gameserver-key` and the lobby's `dev-lobby-key`; [docs/api/archives.md](docs/api/archives.md#examples)
 has `curl.exe` calls to try the archive routes.
 
